@@ -163,6 +163,67 @@ def render(m: dict) -> str:
     return "\n".join(L)
 
 
+def stress() -> str:
+    """The robustness block. Every sentence is computed, so it cannot drift from results/stress.json."""
+    m = json.loads((ROOT / "results" / "stress.json").read_text())
+    L = ["Rules and code were committed before the run (`src/stress.py`). Every cell is shown and none was used to "
+         "change the base case. Numbers are Sharpe ratios after costs unless stated.", "",
+         "**Trading late**, on one common sample", "",
+         "| Trades happen | 1/N | Momentum | ML | ML minus 1/N | p |", "|---|---|---|---|---|---|"]
+    name = {"0": "At the close of the signal date", "1": "1 trading day later", "5": "5 trading days later"}
+    for k, r in m["delay"].items():
+        L.append(f"| {name[k]} | {r['1/N']:.2f} | {r['Momentum']:.2f} | {r['ML']:.2f} | {r['ml_minus_1n']:+.2f} | {r['p_value']:.2f} |")
+    L += ["", "**Calm and turbulent months**, split by whether lagged market volatility is above its own past median", "",
+          "| Regime | Months | 1/N | Momentum | ML | ML rank IC | t |", "|---|---|---|---|---|---|---|"]
+    for k, r in m["regimes"].items():
+        L.append(f"| {k.capitalize()} | {r['months']} | {r['1/N']:.2f} | {r['Momentum']:.2f} | {r['ML']:.2f} | {r['ic']:.3f} | {r['ic_t']:.2f} |")
+    L += ["", "| ML rank IC | Calm | Turbulent |", "|---|---|---|"]
+    for k, r in m["regimes_by_half"].items():
+        L.append(f"| {k} | {r['calm']['ic']:.3f} ({r['calm']['months']} months) | {r['turbulent']['ic']:.3f} ({r['turbulent']['months']} months) |")
+    cell = lambda r: f"{r['ML']:.2f}"
+    L += ["", "**Model settings**: ML Sharpe ratio, with the rank IC in brackets, for each number of trees and tree depth", ""]
+    depths = sorted({r["depth"] for r in m["model"]})
+    L += ["| Trees | " + " | ".join(f"Depth {d}" for d in depths) + " |", "|---|" + "---|" * len(depths)]
+    for t in sorted({r["trees"] for r in m["model"]}):
+        row = {r["depth"]: r for r in m["model"] if r["trees"] == t}
+        L.append(f"| {t} | " + " | ".join(f"{cell(row[d])} ({row[d]['ic']:.3f})" for d in depths) + " |")
+    L += ["", "**Portfolio settings**: ML Sharpe ratio for each covariance window and weight cap", ""]
+    caps = sorted({r["cap"] for r in m["portfolio"]})
+    L += ["| Covariance window | " + " | ".join(f"Cap {pct(c, 0)}" for c in caps) + " |", "|---|" + "---|" * len(caps)]
+    for w in sorted({r["cov_window"] for r in m["portfolio"]}):
+        row = {r["cap"]: r for r in m["portfolio"] if r["cov_window"] == w}
+        L.append(f"| {w} days | " + " | ".join(cell(row[c]) for c in caps) + " |")
+    L += ["", "**Leave one asset out**: features, model and portfolio rebuilt without it", "",
+          "| Removed | 1/N | ML | ML minus 1/N | ML rank IC | t |", "|---|---|---|---|---|---|"]
+    for r in m["leave_one_out"]:
+        L.append(f"| {r['dropped']} | {r['1/N']:.2f} | {r['ML']:.2f} | {r['ML'] - r['1/N']:+.2f} | {r['ic']:.3f} | {r['ic_t']:.2f} |")
+    grid = m["model"] + m["portfolio"]
+    lo = m["leave_one_out"]
+    L += ["", f"ML beats 1/N in {sum(r['ML'] > r['1/N'] for r in grid)} of {len(grid)} settings (Sharpe ratio "
+          f"{min(r['ML'] for r in grid):.2f} to {max(r['ML'] for r in grid):.2f}) and in "
+          f"{sum(r['ML'] > r['1/N'] for r in lo)} of {len(lo)} leave one out runs. The rank IC is positive in "
+          f"{sum(r['ic'] > 0 for r in m['model'] + lo)} of {len(m['model'] + lo)} refits, with t above 2 in "
+          f"{sum(r['ic_t'] > 2 for r in m['model'] + lo)}."]
+    d, h = m["delay"], m["regimes_by_half"]["2010-2026"]
+    checks = {
+        "ML Sharpe falls with each delay": d["0"]["ML"] > d["1"]["ML"] > d["5"]["ML"],
+        "1/N does not depend on the delay": max(abs(d[k]["1/N"] - d["0"]["1/N"]) for k in d) < 0.02,
+        "ML never beats 1/N in the settings grids": all(r["ML"] < r["1/N"] for r in grid),
+        "after 2010 the IC is positive when calm and negative when turbulent": h["calm"]["ic"] > 0 > h["turbulent"]["ic"],
+    }
+    failed = [k for k, ok in checks.items() if not ok]
+    if failed:
+        raise SystemExit("The robustness text no longer matches the results. Failed: " + "; ".join(failed))
+    L += ["", f"**What this adds.** The conclusion does not hang on a setting: no cell of either grid beats 1/N. The signal is "
+          f"also short-lived. Trading one day late lowers the ML Sharpe ratio from {d['0']['ML']:.2f} to {d['1']['ML']:.2f}, "
+          f"and five days late to {d['5']['ML']:.2f}, while 1/N does not move. And the fading after 2010 sits in turbulent "
+          f"months: the rank IC there was {h['turbulent']['ic']:.3f}, against {h['calm']['ic']:.3f} in calm ones. That last "
+          "split has about 100 months a side and its difference was not tested, so it is a lead for new data and not a finding. "
+          "Dropping one asset at a time can put ML level with 1/N or slightly ahead, by at most "
+          f"{max(r['ML'] - r['1/N'] for r in lo):.2f}, which is well inside the noise."]
+    return "\n".join(L)
+
+
 def fill(text: str, name: str, body: str) -> str:
     start, end = MARK.format(name=name), END.format(name=name)
     a, b = text.index(start) + len(start), text.index(end)
@@ -173,7 +234,7 @@ def main() -> None:
     readme = ROOT / "README.md"
     text = readme.read_text()
     m = load()
-    new = fill(fill(text, "headline", headline(m)), "results", render(m))
+    new = fill(fill(fill(text, "headline", headline(m)), "results", render(m)), "stress", stress())
     if "--check" in sys.argv:
         if new != text:
             print("README is out of date; run python scripts/render_readme.py")
